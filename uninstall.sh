@@ -44,6 +44,24 @@ for rel in [
         if not dry_run:
             os.unlink(p)
 
+# 1b. Remove Antigravity global plugin (and any per-provider symlinks in T3 Code)
+ag_plugin = H("~/.gemini/config/plugins/codegraph")
+if os.path.lexists(ag_plugin):
+    note("Remove Antigravity plugin: ~/.gemini/config/plugins/codegraph")
+    if not dry_run:
+        if os.path.isdir(ag_plugin) and not os.path.islink(ag_plugin):
+            shutil.rmtree(ag_plugin)
+        else:
+            os.unlink(ag_plugin)
+t3_ag_root = H("~/.t3/userdata/providers/antigravity")
+if os.path.isdir(t3_ag_root):
+    for entry in os.listdir(t3_ag_root):
+        sub_link = os.path.join(t3_ag_root, entry, "config", "plugins", "codegraph")
+        if os.path.islink(sub_link):
+            note(f"Remove T3 Antigravity plugin link: {sub_link}")
+            if not dry_run:
+                os.unlink(sub_link)
+
 # 2. Strip marker-fenced CodeGraph block from instruction files
 for rel in [
     "~/.claude/CLAUDE.md",

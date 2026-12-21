@@ -83,7 +83,7 @@ def note(msg):
     prefix = "(dry-run) " if dry_run else ""
     print(f"[codegraph-compact-cli] {prefix}{msg}")
 
-# Frontmatter rule agents (Antigravity, Cursor, Grok Build)
+# Frontmatter rule agents (Cursor, Grok Build, legacy ~/.gemini/rules)
 for base_dir, rel_target in [
     ("~/.gemini", "~/.gemini/rules/codegraph.md"),
     ("~/.cursor", "~/.cursor/rules/codegraph.md"),
@@ -96,6 +96,39 @@ for base_dir, rel_target in [
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as f:
                 f.write(full_rule)
+
+# Antigravity global plugin (~/.gemini/config/plugins/codegraph) + T3 Code Antigravity provider configs
+ag_config_dir = H("~/.gemini/config")
+t3_ag_root = H("~/.t3/userdata/providers/antigravity")
+has_t3_ag = os.path.isdir(t3_ag_root)
+if os.path.isdir(ag_config_dir) or has_t3_ag:
+    plugin_dir = os.path.join(ag_config_dir, "plugins", "codegraph")
+    note("Install Antigravity plugin: ~/.gemini/config/plugins/codegraph")
+    if not dry_run:
+        os.makedirs(os.path.join(plugin_dir, "rules"), exist_ok=True)
+        with open(os.path.join(plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "name": "codegraph-compact-cli",
+                "repository": "https://github.com/EduardoRegisOrrico/codegraph-compact-cli",
+            }, f, indent=2)
+            f.write("\n")
+        with open(os.path.join(plugin_dir, "rules", "AGENTS.md"), "w", encoding="utf-8") as f:
+            f.write(body + "\n")
+    if has_t3_ag:
+        for entry in os.listdir(t3_ag_root):
+            cfg = os.path.join(t3_ag_root, entry, "config")
+            if os.path.isdir(cfg):
+                link_path = os.path.join(cfg, "plugins")
+                if not os.path.lexists(link_path):
+                    note(f"Link Antigravity plugins into T3 Code provider: {cfg}/plugins")
+                    if not dry_run:
+                        os.symlink(os.path.join(ag_config_dir, "plugins"), link_path)
+                elif os.path.isdir(link_path) and not os.path.islink(link_path):
+                    sub_link = os.path.join(link_path, "codegraph")
+                    if not os.path.lexists(sub_link):
+                        note(f"Link codegraph plugin into T3 Code provider: {sub_link}")
+                        if not dry_run:
+                            os.symlink(plugin_dir, sub_link)
 
 # Marker-fenced instruction file agents (Claude Code, Codex, OpenCode, Pi)
 for base_dir, rel_target in [
