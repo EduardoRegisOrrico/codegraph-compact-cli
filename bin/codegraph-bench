@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""
+codegraph-bench — Quantify CodeGraph token & tool-call savings on your local projects.
+
+Subcommands:
+  ab       Run a controlled A/B test (CodeGraph OFF vs ON) using Claude Code headless CLI.
+  compare  Compare one or more Antigravity transcript pairs (control vs codegraph).
+  audit    Analyze real historical Claude Code + Antigravity sessions (last N days) to see
+           CodeGraph adoption rate and token/tool-call differences.
+"""
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+CODEGRAPH_BIN = shutil.which("codegraph") or os.path.expanduser("~/.local/bin/codegraph")
+ANTIGRAVITY_BRAIN_GLOB = os.path.expanduser(
+    "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl"
+)
+CLAUDE_LOGS_GLOB = os.path.expanduser("~/.claude/projects/*/*.jsonl")
+
+
+def fmt_int(n):
+    return f"{int(round(n)):,}"
+
+
+def pct_delta(base, new):
+    if not base:
+        return "n/a"
+    d = ((new - base) / base) * 100.0
+    sign = "+" if d > 0 else ""
+    return f"{sign}{d:.1f}%"
+
+
+def parse_iso(ts):
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def parse_antigravity_transcript(path):
+    total_uncached = 0
+    total_cache_read = 0
+    total_output = 0
+    last_context = 0
+    llm_turns = 0
+    tool_calls = 0
+    cg_calls = 0
+    explore_calls = 0
+    tool_counts = {}
+    first_ts = None
+    last_ts = None
+
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+
+            ts = parse_iso(d.get("created_at"))
+            if ts:
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+
+            if "input_tokens" in d or "output_tokens" in d:
+                llm_turns += 1
+                inp = int(d.get("input_tokens") or 0)
+                cr = int(d.get("cache_read_tokens") or 0)
+                out = int(d.get("output_tokens") or 0)
+                total_uncached += inp
+                total_cache_read += cr
+                total_output += out
+                ctx = inp + cr
+                if ctx > 0:
+                    last_context = ctx
+
+            tcs = d.get("tool_calls") or []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tool_calls += 1
+                name = tc.get("name") or tc.get("tool") or "unknown"
+                args_str = json.dumps(tc.get("arguments") or tc.get("args") or "")
+                tool_counts[name] = tool_counts.get(name, 0) + 1
+                if "codegraph" in name.lower() or "codegraph" in args_str.lower():
+                    cg_calls += 1
+                if name in ("read_file", "run_command", "grep_search", "find_by_name", "list_dir"):
+                    explore_calls += 1
+
+    duration_s = (last_ts - first_ts).total_seconds() if (first_ts and last_ts) else 0.0
+    total_input = total_uncached + total_cache_read
+    return {
+        "source": "antigravity",
+        "path": path,
+        "total_tokens": total_input + total_output,
+        "input_tokens": total_input,
+        "cache_read_tokens": total_cache_read,
+        "uncached_input_tokens": total_uncached,
+        "output_tokens": total_output,
+        "final_context_tokens": last_context,
+        "llm_turns": llm_turns,
+        "tool_calls": tool_calls,
+        "codegraph_calls": cg_calls,
+        "other_explore_calls": explore_calls,
+        "tool_counts": tool_counts,
+        "duration_s": duration_s,
+    }
+
+
+def parse_claude_transcript(path):
+    by_msg = {}
+    tool_calls = 0
+    cg_calls = 0
+    explore_calls = 0
+    first_ts = None
+    last_ts = None
+
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            ts = parse_iso(d.get("timestamp"))
+            if ts:
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+            if d.get("type") != "assistant":
+                continue
+            msg = d.get("message")
+            if not isinstance(msg, dict):
+                continue
+            mid = msg.get("id") or f"anon-{len(by_msg)}"
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                by_msg[mid] = usage
+            for block in msg.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    tool_calls += 1
+                    name = (block.get("name") or "").lower()
+                    inp_s = json.dumps(block.get("input") or "").lower()
+                    if "codegraph" in name or ("codegraph " in inp_s and name == "bash"):
+                        cg_calls += 1
+                    if name in ("read", "grep", "glob", "bash"):
+                        explore_calls += 1
+
+    total_uncached = 0
+    total_cache_read = 0
+    total_output = 0
+    last_context = 0
+    for u in by_msg.values():
+        inp = int(u.get("input_tokens") or 0)
+        cc = int(u.get("cache_creation_input_tokens") or 0)
+        cr = int(u.get("cache_read_input_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        total_uncached += inp + cc
+        total_cache_read += cr
+        total_output += out
+        ctx = inp + cc + cr
+        if ctx > 0:
+            last_context = ctx
+
+    total_input = total_uncached + total_cache_read
+    duration_s = (last_ts - first_ts).total_seconds() if (first_ts and last_ts) else 0.0
+    return {
+        "source": "claude",
+        "path": path,
+        "total_tokens": total_input + total_output,
+        "input_tokens": total_input,
+        "cache_read_tokens": total_cache_read,
+        "uncached_input_tokens": total_uncached,
+        "output_tokens": total_output,
+        "final_context_tokens": last_context,
+        "llm_turns": len(by_msg),
+        "tool_calls": tool_calls,
+        "codegraph_calls": cg_calls,
+        "other_explore_calls": explore_calls,
+        "duration_s": duration_s,
+    }
+
+
+def resolve_transcript(id_or_path):
+    if os.path.isfile(id_or_path):
+        return id_or_path
+    matches = glob.glob(
+        os.path.expanduser(
+            f"~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/{id_or_path}/.system_generated/logs/transcript.jsonl"
+        )
+    )
+    if matches:
+        return matches[0]
+    raise FileNotFoundError(f"Could not locate transcript for: {id_or_path}")
+
+
+def cmd_compare(args):
+    pairs = []
+    for spec in args.pairs:
+        if ":" not in spec:
+            sys.exit(f"Invalid pair '{spec}'. Expected CONTROL_ID:CODEGRAPH_ID (or LABEL=CONTROL_ID:CODEGRAPH_ID)")
+        if "=" in spec:
+            label, rest = spec.split("=", 1)
+        else:
+            label, rest = f"Task {len(pairs)+1}", spec
+        c_id, g_id = rest.split(":", 1)
+        c = parse_antigravity_transcript(resolve_transcript(c_id))
+        g = parse_antigravity_transcript(resolve_transcript(g_id))
+        pairs.append((label, c, g))
+
+    if args.json:
+        print(json.dumps([{"label": l, "control": c, "codegraph": g} for l, c, g in pairs], indent=2))
+        return
+
+    print(f"{'Task':<18} {'Metric':<18} {'Control':>12} {'CodeGraph':>12} {'Delta':>10}")
+    print("-" * 74)
+    agg_c = {k: 0 for k in ("total_tokens", "uncached_input_tokens", "cache_read_tokens", "output_tokens", "final_context_tokens", "tool_calls", "llm_turns", "duration_s")}
+    agg_g = dict(agg_c)
+    for label, c, g in pairs:
+        for k in agg_c:
+            agg_c[k] += c[k]
+            agg_g[k] += g[k]
+        rows = [
+            ("Total tokens", c["total_tokens"], g["total_tokens"]),
+            ("Uncached input", c["uncached_input_tokens"], g["uncached_input_tokens"]),
+            ("Output tokens", c["output_tokens"], g["output_tokens"]),
+            ("Final context", c["final_context_tokens"], g["final_context_tokens"]),
+            ("Tool calls", c["tool_calls"], g["tool_calls"]),
+            ("LLM turns", c["llm_turns"], g["llm_turns"]),
+            ("Wall time (s)", round(c["duration_s"], 1), round(g["duration_s"], 1)),
+        ]
+        for i, (m, cv, gv) in enumerate(rows):
+            t_col = label if i == 0 else ""
+            cv_s = f"{cv:.1f}" if isinstance(cv, float) else fmt_int(cv)
+            gv_s = f"{gv:.1f}" if isinstance(gv, float) else fmt_int(gv)
+            print(f"{t_col:<18} {m:<18} {cv_s:>12} {gv_s:>12} {pct_delta(cv, gv):>10}")
+        print("-" * 74)
+
+    if len(pairs) > 1:
+        for i, (m, k) in enumerate([
+            ("Total tokens", "total_tokens"),
+            ("Uncached input", "uncached_input_tokens"),
+            ("Output tokens", "output_tokens"),
+            ("Final context", "final_context_tokens"),
+            ("Tool calls", "tool_calls"),
+            ("LLM turns", "llm_turns"),
+            ("Wall time (s)", "duration_s"),
+        ]):
+            t_col = "COMBINED" if i == 0 else ""
+            cv, gv = agg_c[k], agg_g[k]
+            cv_s = f"{cv:.1f}" if k == "duration_s" else fmt_int(cv)
+            gv_s = f"{gv:.1f}" if k == "duration_s" else fmt_int(gv)
+            print(f"{t_col:<18} {m:<18} {cv_s:>12} {gv_s:>12} {pct_delta(cv, gv):>10}")
+
+
+def cmd_audit(args):
+    cutoff = time.time() - args.days * 86400
+    sessions = []
+
+    for p in glob.glob(ANTIGRAVITY_BRAIN_GLOB):
+        if os.path.getmtime(p) >= cutoff:
+            s = parse_antigravity_transcript(p)
+            if s["llm_turns"] > 0 and s["tool_calls"] > 0:
+                sessions.append(s)
+
+    for p in glob.glob(CLAUDE_LOGS_GLOB):
+        if os.path.getmtime(p) >= cutoff:
+            s = parse_claude_transcript(p)
+            if s["llm_turns"] > 0 and s["tool_calls"] > 0:
+                sessions.append(s)
+
+    with_cg = [s for s in sessions if s["codegraph_calls"] > 0]
+    without_cg = [s for s in sessions if s["codegraph_calls"] == 0 and s["other_explore_calls"] > 0]
+
+    print(f"CodeGraph Audit — last {args.days} day(s)")
+    print(f"Total active tool-using sessions: {len(sessions)} (Antigravity + Claude Code)")
+    denom = len(with_cg) + len(without_cg)
+    rate = (100.0 * len(with_cg) / denom) if denom else 0.0
+    print(f"Sessions using CodeGraph:         {len(with_cg)} / {denom} ({rate:.1f}%)")
+    print()
+
+    def summarize(label, items):
+        if not items:
+            print(f"{label:<22} (no sessions yet)")
+            return
+        med_tok = statistics.median(s["total_tokens"] for s in items)
+        med_unc = statistics.median(s["uncached_input_tokens"] for s in items)
+        med_tc = statistics.median(s["tool_calls"] for s in items)
+        med_turns = statistics.median(s["llm_turns"] for s in items)
+        print(
+            f"{label:<22} n={len(items):<4}  med_total_tok={fmt_int(med_tok):>10}  "
+            f"med_uncached={fmt_int(med_unc):>9}  med_tools={med_tc:>5.1f}  med_turns={med_turns:>4.1f}"
+        )
+
+    summarize("Without CodeGraph", without_cg)
+    summarize("With CodeGraph", with_cg)
+
+
+def run_claude_arm(repo, prompt, model, mode, timeout_s):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        if mode == "mcp":
+            cfg = {
+                "mcpServers": {
+                    "codegraph": {
+                        "type": "stdio",
+                        "command": CODEGRAPH_BIN,
+                        "args": ["serve", "--mcp"],
+                    }
+                }
+            }
+        else:
+            cfg = {"mcpServers": {}}
+        json.dump(cfg, tf)
+        mcp_path = tf.name
+
+    try:
+        if mode == "mcp":
+            prefix = "Use `mcp__codegraph__codegraph_explore` as your primary way to explore code. Do NOT edit any files.\n\n"
+            allowed = "mcp__codegraph__*,Read,Grep,Glob"
+        elif mode == "cli":
+            prefix = (
+                "Use CodeGraph compact CLI commands in Bash FIRST (`codegraph impact -d 4`, `codegraph callers`, "
+                "`codegraph callees`, `codegraph query`, `codegraph node -f <file> --symbols-only`, chained in one command) "
+                "to map exact files/lines, then Read only the needed files. Do NOT run `codegraph explore`. Do NOT edit any files.\n\n"
+            )
+            allowed = "Bash(codegraph *),Read,Grep,Glob"
+        else:
+            prefix = "Do NOT run `codegraph` in bash. Use standard Read/Grep/Glob tools only. Do NOT edit any files.\n\n"
+            allowed = "Read,Grep,Glob"
+
+        cmd = [
+            "claude",
+            "-p",
+            prefix + prompt,
+            "--output-format",
+            "json",
+            "--strict-mcp-config",
+            "--mcp-config",
+            mcp_path,
+            "--permission-mode",
+            "bypassPermissions",
+            "--allowedTools",
+            allowed,
+        ]
+        if model:
+            cmd += ["--model", model]
+
+        t0 = time.time()
+        proc = subprocess.run(
+            cmd,
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        elapsed = time.time() - t0
+        if proc.returncode != 0:
+            raise RuntimeError(f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:400]}")
+        data = json.loads(proc.stdout)
+        usage = data.get("usage") or {}
+        inp = int(usage.get("input_tokens") or 0)
+        cc = int(usage.get("cache_creation_input_tokens") or 0)
+        cr = int(usage.get("cache_read_input_tokens") or 0)
+        out = int(usage.get("output_tokens") or 0)
+        return {
+            "total_tokens": inp + cc + cr + out,
+            "uncached_input_tokens": inp + cc,
+            "cache_read_tokens": cr,
+            "output_tokens": out,
+            "cost_usd": float(data.get("total_cost_usd") or 0.0),
+            "turns": int(data.get("num_turns") or 0),
+            "duration_s": float(data.get("duration_ms") or (elapsed * 1000)) / 1000.0,
+            "is_error": bool(data.get("is_error")),
+            "result_preview": (data.get("result") or "")[:240],
+        }
+    finally:
+        try:
+            os.unlink(mcp_path)
+        except OSError:
+            pass
+
+
+def cmd_ab(args):
+    repo = os.path.abspath(os.path.expanduser(args.repo))
+    if not os.path.isdir(os.path.join(repo, ".codegraph")):
+        sys.exit(f"No .codegraph/ directory found in {repo}. Run `codegraph init --yes --local-only {repo}` first.")
+
+    print(f"Repo:   {repo}")
+    print(f"Model:  {args.model or 'default'}")
+    print(f"Mode:   {args.mode} (vs control)")
+    print(f"Prompt: {args.prompt}\n")
+
+    print("Running CONTROL arm (no CodeGraph)...", flush=True)
+    ctrl = run_claude_arm(repo, args.prompt, args.model, mode="control", timeout_s=args.timeout)
+    print(f"Running CODEGRAPH ({args.mode.upper()}) arm...", flush=True)
+    cg = run_claude_arm(repo, args.prompt, args.model, mode=args.mode, timeout_s=args.timeout)
+
+    if args.json:
+        print(json.dumps({"control": ctrl, "codegraph": cg}, indent=2))
+        return
+
+    print()
+    print(f"{'Metric':<22} {'Control':>12} {'CodeGraph':>12} {'Delta':>10}")
+    print("-" * 60)
+    rows = [
+        ("Total tokens", ctrl["total_tokens"], cg["total_tokens"], fmt_int),
+        ("Uncached input", ctrl["uncached_input_tokens"], cg["uncached_input_tokens"], fmt_int),
+        ("Cache read tokens", ctrl["cache_read_tokens"], cg["cache_read_tokens"], fmt_int),
+        ("Output tokens", ctrl["output_tokens"], cg["output_tokens"], fmt_int),
+        ("LLM turns", ctrl["turns"], cg["turns"], fmt_int),
+        ("Wall time (s)", ctrl["duration_s"], cg["duration_s"], lambda x: f"{x:.1f}"),
+        ("Cost (USD)", ctrl["cost_usd"], cg["cost_usd"], lambda x: f"${x:.4f}"),
+    ]
+    for name, cv, gv, fn in rows:
+        print(f"{name:<22} {fn(cv):>12} {fn(gv):>12} {pct_delta(cv, gv):>10}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="codegraph-bench", description="Quantify CodeGraph token savings locally.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_ab = sub.add_parser("ab", help="Run a live A/B test with Claude Code (CodeGraph OFF vs ON)")
+    p_ab.add_argument("--repo", required=True, help="Path to an indexed git repo")
+    p_ab.add_argument("--prompt", required=True, help="Codebase question to benchmark")
+    p_ab.add_argument("--model", default="sonnet", help="Claude model alias (default: sonnet)")
+    p_ab.add_argument("--mode", choices=["cli", "mcp"], default="cli", help="CodeGraph arm mode: cli (compact, default) or mcp")
+    p_ab.add_argument("--timeout", type=int, default=300, help="Timeout per arm in seconds")
+    p_ab.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ab.set_defaults(func=cmd_ab)
+
+    p_cmp = sub.add_parser("compare", help="Compare Antigravity transcript pairs (CONTROL_ID:CODEGRAPH_ID)")
+    p_cmp.add_argument("pairs", nargs="+", help="One or more [LABEL=]CONTROL_ID:CODEGRAPH_ID specs")
+    p_cmp.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_cmp.set_defaults(func=cmd_compare)
+
+    p_aud = sub.add_parser("audit", help="Audit historical Claude Code & Antigravity sessions")
+    p_aud.add_argument("--days", type=int, default=7, help="Lookback window in days (default: 7)")
+    p_aud.set_defaults(func=cmd_audit)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
