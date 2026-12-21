@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DRY_RUN=0
+REMOVE_CLI=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --remove-cli) REMOVE_CLI=1 ;;
+    -h|--help)
+      echo "Usage: ./uninstall.sh [--dry-run] [--remove-cli]"
+      echo "  --dry-run     Print planned removals without modifying files"
+      echo "  --remove-cli  Also remove ~/.local/bin/codegraph and ~/.codegraph"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+python3 - "$DRY_RUN" "$REMOVE_CLI" <<'PYEOF'
+import os, re, shutil, sys
+
+dry_run = sys.argv[1] == "1"
+remove_cli = sys.argv[2] == "1"
+H = os.path.expanduser
+
+def note(msg):
+    prefix = "(dry-run) " if dry_run else ""
+    print(f"[codegraph-compact-cli] {prefix}{msg}")
+
+# 1. Remove rule files created by install.sh
+for rel in [
+    "~/.gemini/rules/codegraph.md",
+    "~/.cursor/rules/codegraph.md",
+    "~/.grok/rules/codegraph.md",
+]:
+    p = H(rel)
+    if os.path.exists(p):
+        note(f"Remove rule: {rel}")
+        if not dry_run:
+            os.unlink(p)
+
+# 2. Strip marker-fenced CodeGraph block from instruction files
+for rel in [
+    "~/.claude/CLAUDE.md",
+    "~/.codex/AGENTS.md",
+    "~/.config/opencode/AGENTS.md",
+    "~/.pi/agent/AGENTS.md",
+]:
+    p = H(rel)
+    if os.path.exists(p):
+        s = open(p, "r", encoding="utf-8").read()
+        if "<!-- CODEGRAPH_START -->" in s:
+            note(f"Strip CodeGraph section from {rel}")
+            if not dry_run:
+                s2 = re.sub(r"\n*<!-- CODEGRAPH_START -->.*?<!-- CODEGRAPH_END -->\n*", "\n", s, flags=re.S).strip()
+                if s2:
+                    open(p, "w", encoding="utf-8").write(s2 + "\n")
+                else:
+                    os.unlink(p)
+
+# 3. Remove codegraph-bench
+bench = H("~/.local/bin/codegraph-bench")
+if os.path.exists(bench):
+    note("Remove ~/.local/bin/codegraph-bench")
+    if not dry_run:
+        os.unlink(bench)
+
+# 4. Optionally remove standalone codegraph CLI
+if remove_cli:
+    for rel in ["~/.local/bin/codegraph", "~/.codegraph"]:
+        p = H(rel)
+        if os.path.lexists(p):
+            note(f"Remove {rel}")
+            if not dry_run:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.unlink(p)
+PYEOF
+
+echo "[codegraph-compact-cli] Done. Per-repo .codegraph/ folders (if any) were left untouched; remove them with 'codegraph uninit'."
