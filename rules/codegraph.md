@@ -14,7 +14,8 @@ In repositories indexed by CodeGraph (a `.codegraph/codegraph.db` file exists at
 - Pass `-p <subrepo>` when working from a multi-repo workspace root.
 
 Workflow:
-1. Run `cg blast` or `cg area` in **Round 1** (combine with `Glob`/`Grep` in the same round if checking E2E specs or schema files).
-2. Treat `cg`'s file paths, symbol names, signatures, line ranges, and call edges as authoritative — then batch targeted `Read` calls in **Round 2** only for the specific files/lines needing implementation detail.
-3. **Never run `codegraph sync` upfront** (it wastes an API round on clean repos) — only run `codegraph sync --no-color` (~0.5s) if you have already edited files, pulled, or switched branches in this session and need updated edges.
-4. **Avoid `codegraph explore`** (its ~24 KB verbatim dumps bloat cache-write tokens and context). If there is no `.codegraph/` directory, skip `cg`.
+1. For **multi-file** tasks (refactors, cross-module bugs, blast-radius analysis, subsystem traces), run **one** `cg blast` or `cg area` command in **Round 1** (do not chain 3 redundant `cg` calls; combine with `Glob`/`Grep` in the same round only if checking E2E specs or schema files).
+2. **Skip `cg` on single-file bugs/edits** where you already know the target file — just `Read` that file directly.
+3. Treat `cg`'s file paths, symbol names, signatures, line ranges, and call edges as authoritative — then batch targeted `Read` calls in **Round 2** for the specific files/lines you need to inspect or edit.
+4. **Never run `codegraph sync` upfront** (it wastes an API round on clean repos) — only run `codegraph sync --no-color` (~0.5s) if you have already edited files, pulled, or switched branches in this session and need updated edges.
+5. **Avoid `codegraph explore`** (its ~24 KB verbatim dumps bloat cache-write tokens and context). If there is no `.codegraph/` directory, skip `cg`.

@@ -1,7 +1,8 @@
 # CodeGraph Compact CLI (`cg`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Claude Opus 5.6](https://img.shields.io/badge/Claude_Opus_5.6--36.0%25_tokens-22c55e)](#claude-code--opus-56-4-way-token-benchmark)
+[![SWE-Bench Hono](https://img.shields.io/badge/SWE--Bench_Hono-3%2F3_PASS_%C2%B7_-24%25_multi--file_tok-22c55e)](#real-swe-bench-coding-benchmark-honojs-hono--reproducible)
+[![Claude Opus 5.6](https://img.shields.io/badge/Claude_Opus_5.6--36.0%25_tokens-22c55e)](#claude-code--opus-56-4-way-exploration-benchmark)
 [![Claude Opus 5.5](https://img.shields.io/badge/Claude_Opus_5.5--15.2%25_USD-22c55e)](#claude-code--opus-55-2-multi-file-tasks-combined)
 [![Antigravity](https://img.shields.io/badge/Antigravity--32.7%25_tokens-22c55e)](#antigravity--gemini-neon-3-multi-file-tasks-combined)
 [![Agents](https://img.shields.io/badge/Agents-Claude_Code_%C2%B7_Cursor_%C2%B7_Antigravity_%C2%B7_Codex_%C2%B7_OpenCode_%C2%B7_Pi_%C2%B7_Grok-6366f1)](#quick-start-manual)
@@ -34,7 +35,35 @@ Set up CodeGraph Compact CLI (`cg`) from https://github.com/EduardoRegisOrrico/c
 
 ---
 
-## Benchmarks (1,307-file TypeScript Monorepo)
+## Real SWE-Bench Coding Benchmark (`honojs/hono` — Reproducible)
+
+To test **actual coding proficiency (not just exploration)**, [`bench/swe_bench_hono.py`](bench/swe_bench_hono.py) checks out 3 real late-2026 `honojs/hono` bugfix PRs at `commit~1` in isolated worktrees, lets **Claude Opus 5.6** edit code and run tests, and grades every arm objectively by applying ONLY each PR's **held-out official test patch** + `tsc -p tsconfig.spec.json --noEmit`:
+
+<img src="assets/benchmark-swe-hono.png" alt="Real SWE-Bench Coding Benchmark on honojs/hono with Claude Opus 5.6" width="100%" />
+
+<details>
+<summary>Raw per-PR results &amp; how to reproduce</summary>
+
+| PR | Scope | Control (`Read`+`Grep`) | Default MCP | `cg` SQLite CLI |
+|---|---|---:|---:|---:|
+| **#5746** (`9ead0de`) | Reject `:__proto__` across 4 routers (9 files) | PASS · 351k · 6 rds · $0.63 | PASS · 380k · 6 rds · $0.78 | **PASS · 229k (-35%) · 4 rds · $0.62** |
+| **#5745** (`0335824`) | Reject regex backrefs/named groups (5 files) | PASS · 239k · 5 rds · $0.45 | PASS · 340k · 6 rds · $0.56 | **PASS · 218k (-9%) · 4 rds** · $0.52 |
+| **#5779** (`2b07503`) | Preserve JSX DOM focus on list update (1 file) | PASS · 189k · 4 rds · $0.47 | **PASS · 142k · 3 rds · $0.43** | PASS · 231k · 4 rds · $0.58 *(single-file: skip `cg`)* |
+| **Combined (all 3)** | **3/3 PASS + `tsc` across all 9 runs** | **779k · 15 rds · $1.55** | **861k (+10.5%) · 15 rds · $1.76 (+14%)** | **678k (-13.0%) · 12 rds (-20%) · $1.72** |
+
+Reproduce yourself:
+```bash
+git clone --depth 80 https://github.com/honojs/hono.git /tmp/bench-hono
+(cd /tmp/bench-hono && CI=true pnpm install --ignore-scripts --frozen-lockfile)
+python3 bench/swe_bench_hono.py --verify-tasks
+python3 bench/swe_bench_hono.py --model claude-opus-5-6
+```
+
+</details>
+
+---
+
+## Exploration Benchmarks (1,307-file TypeScript Monorepo)
 
 | Approach | What the agent gets per call | Typical payload | Opus 5.6 Total Tokens |
 |---|---|---:|---:|
@@ -43,7 +72,7 @@ Set up CodeGraph Compact CLI (`cg`) from https://github.com/EduardoRegisOrrico/c
 | **Standard `codegraph` CLI** | Single-symbol `impact`/`callers` + defensive `sync` round | 1–3.6 KB | 1.45M (+17.0% · +4.2% USD) |
 | **`cg` SQLite CLI (`cg blast` / `cg area`)** | Full multi-hop graph + cross-tier HTTP routes + subsystem map in 1 call (3 rounds) | **~8 KB** | **794k (-36.0% · -15.1% USD)** |
 
-### Claude Code / Opus 5.6 (4-Way Token Benchmark)
+### Claude Code / Opus 5.6 (4-Way Exploration Benchmark)
 
 <img src="assets/benchmark-claude-opus-5-6.png" alt="Claude Code Opus 5.6 4-Way Token Benchmark: Control vs Default MCP vs codegraph CLI vs cg SQLite CLI" width="100%" />
 
