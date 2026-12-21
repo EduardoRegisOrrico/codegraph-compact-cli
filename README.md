@@ -1,16 +1,21 @@
-# CodeGraph Compact CLI Setup
+# CodeGraph Compact CLI (`cg`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Claude Opus 5.6](https://img.shields.io/badge/Claude_Opus_5.6-Benchmarked-3b82f6)](#claude-code--opus-56-token--quota-focus)
+[![Claude Opus 5.6](https://img.shields.io/badge/Claude_Opus_5.6--36.0%25_tokens-22c55e)](#claude-code--opus-56-4-way-token-benchmark)
 [![Claude Opus 5.5](https://img.shields.io/badge/Claude_Opus_5.5--15.2%25_USD-22c55e)](#claude-code--opus-55-2-multi-file-tasks-combined)
 [![Antigravity](https://img.shields.io/badge/Antigravity--32.7%25_tokens-22c55e)](#antigravity--gemini-neon-3-multi-file-tasks-combined)
 [![Agents](https://img.shields.io/badge/Agents-Claude_Code_%C2%B7_Cursor_%C2%B7_Antigravity_%C2%B7_Codex_%C2%B7_OpenCode_%C2%B7_Pi_%C2%B7_Grok-6366f1)](#quick-start-manual)
 
-**Measured, honest guide to using [CodeGraph](https://github.com/colbymchenry/codegraph) without burning extra tokens or subscription quota.**
+**Cut real AI coding-agent token consumption by 36% even on Claude Opus 5.6 — by querying [CodeGraph](https://github.com/colbymchenry/codegraph)'s local SQLite graph directly instead of using its bloated default MCP server.**
 
-By default, `codegraph install` wires an MCP server (`codegraph_explore`, ~24 KB of verbatim code per call) plus a `UserPromptSubmit` hook (~9 KB of guessed context on every prompt). Across **three models/harnesses** on a real 1,307-file TypeScript monorepo, **Default CodeGraph MCP lost on real cost/quota every single time** (+209% tokens on Antigravity, +8.2% USD on Opus 5.5, +18.5% uncached tokens / +15.5% USD on Opus 5.6).
+By default, `codegraph install` wires an MCP server (`codegraph_explore`, ~24 KB of verbatim code per call) plus a `UserPromptSubmit` hook (~9 KB of guessed context on every prompt). Across **every model we benchmarked**, Default CodeGraph MCP **lost on real cost/quota** (+209% tokens on Antigravity, +8.2% USD on Opus 5.5, +10.5% total / +18.5% uncached tokens / +15.5% USD on Opus 5.6).
 
-Switching to CodeGraph's **compact structural CLI** (`impact -d 4`, `callers`, `callees`, `query`, `node --symbols-only` — 1–3.6 KB per call) delivers major wins on **Antigravity (-32.7% tokens)** and **Claude Opus 5.5 (-15.2% USD, -18.6% tokens)** — while on **Claude Opus 5.6**, native parallel `Read`+`Grep` got so fast (4–5 batched rounds) that Compact CLI only beats Control on multi-hop **blast-radius** queries (-2.7% uncached tokens, -70% tool calls) and shouldn't be forced on broad feature scans.
+And on **Claude Opus 5.6**, native parallel `Read` + `Grep` got so fast (4–5 batched API rounds) that even standard single-symbol `codegraph` CLI commands lost (+17% total tokens).
+
+**The fix: [`bin/cg`](bin/cg)** — a zero-dependency Python CLI that queries `.codegraph/codegraph.db` directly in ~50–97ms with compound primitives built for parallel-tool agents (`cg blast`, `cg area`, `cg outline`, `cg query`), collapsing exploration from 4–5 API rounds down to **3 rounds** with identical answer accuracy:
+- **-36.0% total tokens** on Claude Opus 5.6 (-44.4% on blast-radius tasks, -25.1% on cross-stack traces)
+- **-11.1% uncached/cache-write tokens** & **-15.1% real USD cost**
+- **-59.6% fewer tool calls** & **-29.5% faster** wall-clock time
 
 ---
 
@@ -19,38 +24,40 @@ Switching to CodeGraph's **compact structural CLI** (`impact -d 4`, `callers`, `
 Paste this prompt into **Claude Code, Cursor, Antigravity, Codex, OpenCode, Pi, or T3 Code** and let your agent set everything up for you:
 
 ```text
-Set up CodeGraph Compact CLI from https://github.com/EduardoRegisOrrico/codegraph-compact-cli on this machine:
+Set up CodeGraph Compact CLI (`cg`) from https://github.com/EduardoRegisOrrico/codegraph-compact-cli on this machine:
 
 1. Clone https://github.com/EduardoRegisOrrico/codegraph-compact-cli to a temporary directory (or ~/codegraph-compact-cli if you prefer keeping it) and inspect install.sh before running it.
-2. Run `./install.sh --clean-mcp` so the standalone `codegraph` CLI is installed with telemetry disabled, any bloated default `codegraph` MCP server or `prompt-hook` is removed, `codegraph-bench` is installed to ~/.local/bin, and the compact CLI rules are written for all my installed coding agents.
+2. Run `./install.sh --clean-mcp` so the standalone `codegraph` CLI is installed with telemetry disabled, any bloated default `codegraph` MCP server or `prompt-hook` is removed, `cg` and `codegraph-bench` are installed to ~/.local/bin, and the `cg` rules are written for all my installed coding agents.
 3. Index the current repository with `codegraph init --yes --local-only` (keeping `.codegraph/` completely untracked by git) and confirm `git status` is clean.
-4. Run a quick smoke check with `codegraph status` and one `codegraph query` to confirm the index works, then summarize what was configured.
+4. Run a quick smoke check with `cg query` (or `cg area`) to confirm the SQLite graph responds in milliseconds, then summarize what was configured.
 ```
 
 ---
 
-## Why Compact CLI beats the default MCP server
+## Benchmarks (1,307-file TypeScript Monorepo)
 
-| Approach | What the agent gets per call | Typical payload | Real effect |
-|---|---|---:|---|
-| **Control (`grep` / `read`)** | Iterative text search + full file reads | Variable | High turn count, repeated file scans |
-| **Default CodeGraph MCP** | `codegraph_explore` verbatim code dumps + 9 KB `prompt-hook` | ~24 KB | Spikes Anthropic cache-write cost (+28%) & triggers harness spill-to-file |
-| **Compact CodeGraph CLI** | Pure call-graph map (`impact`, `callers`, `callees`, `query`, `node --symbols-only`) + targeted file reads | **1–3.6 KB** | **Lower real USD cost, fewer turns, smaller final context** |
+| Approach | What the agent gets per call | Typical payload | Opus 5.6 Total Tokens |
+|---|---|---:|---:|
+| **Control (`Read` + `Grep` + `Glob`)** | Parallel text search + full file reads (4–5 rounds) | Variable | 1.24M (baseline) |
+| **Default CodeGraph MCP** | `codegraph_explore` verbatim code dumps + 9 KB `prompt-hook` | ~24 KB | 1.37M (+10.5% · +15.5% USD) |
+| **Standard `codegraph` CLI** | Single-symbol `impact`/`callers` + defensive `sync` round | 1–3.6 KB | 1.45M (+17.0% · +4.2% USD) |
+| **`cg` SQLite CLI (`cg blast` / `cg area`)** | Full multi-hop graph + cross-tier HTTP routes + subsystem map in 1 call (3 rounds) | **~8 KB** | **794k (-36.0% · -15.1% USD)** |
 
-### Claude Code / Opus 5.6 (token & quota focus)
+### Claude Code / Opus 5.6 (4-Way Token Benchmark)
 
-<img src="assets/benchmark-claude-opus-5-6.png" alt="Claude Code Opus 5.6 3-Way Token Benchmark: Control vs Default CodeGraph MCP vs Compact CodeGraph CLI" width="100%" />
+<img src="assets/benchmark-claude-opus-5-6.png" alt="Claude Code Opus 5.6 4-Way Token Benchmark: Control vs Default MCP vs codegraph CLI vs cg SQLite CLI" width="100%" />
 
 <details>
-<summary>Raw numbers table (Claude Code / Opus 5.6 · 1,307-file TS monorepo)</summary>
+<summary>Raw numbers table (Claude Code / Opus 5.6 · T2 Blast Radius + T3 Push Web+Mobile)</summary>
 
-| Setup | Total Tokens | Uncached / Cache Write | Final Context | API Rounds | Tool Calls | Real Cost (USD) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Control (`Read` + `Grep` + `Glob`)** | **1.24M** | **293k** | **319k** | **9 (5 + 4)** | 52 | **$2.759** |
-| Default CodeGraph MCP (`codegraph_explore`) | 1.37M (+10.5%) | 347k (+18.5%) | 362k (+13.4%) | 9 (5 + 4) | 35 (-33%) | $3.186 (+15.5%) |
-| Compact CodeGraph CLI | 1.45M (+17.0%) | 305k (+4.0%) | 334k (+4.6%) | 10 (5 + 5) | **23 (-56%)** | $2.875 (+4.2%) |
+| Setup | Total Tokens | Uncached / Cache Write | Final Context | API Rounds | Tool Calls | Real Cost (USD) | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Control (`Read` + `Grep` + `Glob`) | 1.24M | 293k | 319k | 9 (5+4) | 52 | $2.76 | 85.5s |
+| Default CodeGraph MCP (`codegraph_explore`) | 1.37M (+10.5%) | 347k (+18.5%) | 362k (+13.4%) | 9 (5+4) | 35 (-33%) | $3.19 (+15.5%) | 80.4s (-6%) |
+| Standard `codegraph` CLI | 1.45M (+17.0%) | 305k (+4.0%) | 334k (+4.6%) | 10 (5+5) | 23 (-56%) | $2.88 (+4.2%) | 82.8s (-3%) |
+| **`cg` SQLite CLI (`blast` / `area`)** | **794k (-36.0%)** | **260k (-11.1%)** | **292k (-8.6%)** | **6 (3+3, -33%)** | **21 (-60%)** | **$2.34 (-15.1%)** | **60.3s (-30%)** |
 
-*Per-task split on Opus 5.6: on **T2 (Blast Radius)** Compact CLI edged Control on uncached tokens (-2.7%), cost (-2.7%), and tool calls (-70%, 8 vs 27). On **T3 (Broad Web+Mobile Push Flow)** Control finished in 4 batched rounds vs CLI's 5 rounds, saving ~204k cached-read tokens. That's why [rules/codegraph.md](rules/codegraph.md) scopes Compact CLI to multi-hop symbol/blast-radius lookups and large repos instead of forcing an extra round on broad scans.*
+*Per-task split on Opus 5.6 (`cg` vs Control): **T2 Blast Radius** `391k` vs `702k` (**-44.4%** total tokens, **-18.6%** uncached, **-22.4%** USD, 8 vs 27 tools, 10/10 coverage); **T3 Push Flow** `403k` vs `538k` (**-25.1%** total tokens, **-3.2%** uncached, **-7.2%** USD, 13 vs 25 tools, 9/10 coverage).*
 
 </details>
 
@@ -95,8 +102,8 @@ cd codegraph-compact-cli
 ```
 
 What `install.sh` does:
-1. Installs standalone `codegraph` CLI to `~/.local/bin/codegraph` (if missing) and turns telemetry off.
-2. Installs `bin/codegraph-bench` to `~/.local/bin/codegraph-bench`.
+1. Installs standalone `codegraph` CLI to `~/.local/bin/codegraph` (if missing) and disables telemetry.
+2. Installs `bin/cg` and `bin/codegraph-bench` to `~/.local/bin/`.
 3. Writes [rules/codegraph.md](rules/codegraph.md) into every detected agent (`Claude Code`, `Antigravity`, `Cursor`, `OpenCode`, `Pi`, `Grok Build`, `Codex`).
 4. With `--clean-mcp`, removes any existing `codegraph` MCP server and `prompt-hook` entries from agent configs.
 
@@ -109,6 +116,15 @@ Run once per repository (`--local-only` keeps `.codegraph/` completely invisible
 ```bash
 cd /path/to/repo
 codegraph init --yes --local-only
+```
+
+### `cg` Commands
+
+```bash
+cg blast lib/auth.ts            # Multi-hop callers + reached HTTP routes + cross-tier UI/test refs (~50ms)
+cg area push                    # Full subsystem map: files, exports, signatures, line ranges, external callers (~90ms)
+cg outline "src/api/*.ts"       # Compact symbol + signature + line-range outline for multiple files
+cg query authenticateUser       # Fast symbol lookup with line ranges & caller counts
 ```
 
 ### T3 Code worktrees (automatic indexing)
@@ -130,12 +146,12 @@ for d in */; do [ ! -L "${d%/}" ] && [ -e "$d/.git" ] && [ ! -d "$d/.codegraph" 
 Don't take anyone's benchmarks on faith — test it on your own codebase:
 
 ```bash
-# Head-to-head A/B test on Claude Code (Compact CLI vs Control, exact tokens + USD)
-codegraph-bench ab --repo /path/to/repo --model opus --mode cli \
+# Head-to-head A/B test on Claude Code (`cg` SQLite CLI vs Control, exact tokens + USD)
+codegraph-bench ab --repo /path/to/repo --model claude-opus-5-6 --mode cg \
   --prompt "Analyze the blast radius of changing ..."
 
-# Compare against Default MCP too
-codegraph-bench ab --repo /path/to/repo --model opus --mode mcp \
+# Compare against standard CLI or Default MCP too
+codegraph-bench ab --repo /path/to/repo --model claude-opus-5-6 --mode mcp \
   --prompt "Analyze the blast radius of changing ..."
 
 # Audit your real daily Claude Code + Antigravity sessions
@@ -149,12 +165,12 @@ codegraph-bench compare CONTROL_ID:CODEGRAPH_ID
 
 ## FAQ & Uninstall
 
-- **Does `.codegraph/` pollute git?** No — `--local-only` puts a self-ignoring `.gitignore` inside `.codegraph/`, so `git status` stays clean and nothing needs to be committed to your repo.
-- **How does the index stay fresh without the MCP file watcher?** The rule tells agents to run `codegraph sync --no-color` (~0.5s on a 1,300-file repo) after edits, pulls, or branch switches when they need updated graph edges.
-- **Does it work with any model (Opus 5.5/5.6, Sonnet, Gemini, Grok, Codex)?** Yes — it's plain CLI commands + global agent instructions, completely model-agnostic.
+- **Does `.codegraph/` pollute git?** No — `--local-only` puts a self-ignoring `.gitignore` inside `.codegraph/`, so `git status` stays clean and nothing needs to be committed.
+- **How does the index stay fresh without the MCP file watcher?** Agents don't waste Round 1 on `codegraph sync`; they only run `codegraph sync --no-color` (~0.5s on a 1,300-file repo) if they have edited files, pulled, or switched branches in the current session and need updated edges.
+- **Does `cg` work on any language?** Yes — it queries `.codegraph/codegraph.db` directly, so it works on all 30+ languages CodeGraph indexes (TypeScript, Python, Go, Rust, Java, Swift, Kotlin, C/C++, etc.).
 - **How do I revert everything cleanly?**
   ```bash
-  ./uninstall.sh              # removes all agent rules/sections + codegraph-bench
+  ./uninstall.sh              # removes all agent rules/sections, cg, and codegraph-bench
   ./uninstall.sh --remove-cli # also removes ~/.local/bin/codegraph
   ```
 

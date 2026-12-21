@@ -337,6 +337,13 @@ def run_claude_arm(repo, prompt, model, mode, timeout_s):
         if mode == "mcp":
             prefix = "Use `mcp__codegraph__codegraph_explore` as your primary way to explore code. Do NOT edit any files.\n\n"
             allowed = "mcp__codegraph__*,Read,Grep,Glob"
+        elif mode == "cg":
+            prefix = (
+                "Use `cg` in Bash in Round 1 (`cg blast <file_or_symbol>` or `cg area <keyword>`, optionally combined with Glob/Grep in Round 1) "
+                "to map exact files, signatures, lines, routes, and callers in one ~50ms call. Do NOT run `codegraph sync` upfront. "
+                "Then batch targeted Read calls in Round 2 only where needed. Target 2-3 total API rounds. Do NOT edit any files.\n\n"
+            )
+            allowed = "Bash(cg *),Read,Grep,Glob"
         elif mode == "cli":
             prefix = (
                 "Use CodeGraph compact CLI commands in Bash FIRST (`codegraph impact -d 4`, `codegraph callers`, "
@@ -345,7 +352,7 @@ def run_claude_arm(repo, prompt, model, mode, timeout_s):
             )
             allowed = "Bash(codegraph *),Read,Grep,Glob"
         else:
-            prefix = "Do NOT run `codegraph` in bash. Use standard Read/Grep/Glob tools only. Do NOT edit any files.\n\n"
+            prefix = "Do NOT run `codegraph` or `cg` in bash. Use standard Read/Grep/Glob tools only. Do NOT edit any files.\n\n"
             allowed = "Read,Grep,Glob"
 
         cmd = [
@@ -442,8 +449,8 @@ def main():
     p_ab = sub.add_parser("ab", help="Run a live A/B test with Claude Code (CodeGraph OFF vs ON)")
     p_ab.add_argument("--repo", required=True, help="Path to an indexed git repo")
     p_ab.add_argument("--prompt", required=True, help="Codebase question to benchmark")
-    p_ab.add_argument("--model", default="sonnet", help="Claude model alias (default: sonnet)")
-    p_ab.add_argument("--mode", choices=["cli", "mcp"], default="cli", help="CodeGraph arm mode: cli (compact, default) or mcp")
+    p_ab.add_argument("--model", default="opus", help="Claude model alias or ID (default: opus)")
+    p_ab.add_argument("--mode", choices=["cg", "cli", "mcp"], default="cg", help="CodeGraph arm mode: cg (SQLite CLI, default), cli (standard), or mcp")
     p_ab.add_argument("--timeout", type=int, default=300, help="Timeout per arm in seconds")
     p_ab.add_argument("--json", action="store_true", help="Output raw JSON")
     p_ab.set_defaults(func=cmd_ab)

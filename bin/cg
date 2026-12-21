@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""
+cg — Ultra-compact structural query CLI directly over .codegraph/codegraph.db (SQLite).
+
+Designed for AI coding agents to get dense multi-hop call graphs, cross-tier HTTP route
+callers, and subsystem symbol maps in ONE ~20-50ms call (~1-5 KB) instead of 10+ file reads
+or bloated 24 KB MCP dumps.
+
+Commands:
+  cg blast <file_or_symbol> [-d 4] [-p repo]   Full multi-hop blast radius + routes + UI/test refs
+  cg area <term...> [-p repo]                  Complete subsystem map (files, symbols, lines, edges)
+  cg outline <path_or_glob...> [-p repo]       Compact symbol + signature + edge outline for files
+  cg query <term> [-p repo]                    Fast symbol lookup with exact lines & caller counts
+"""
+
+import argparse
+import collections
+import fnmatch
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+
+SKIP_KINDS = ("import", "file", "property", "field")
+TEST_RE = re.compile(r"(^|/)(tests?|__tests__|e2e|spec)/|\.(test|spec)\.[^/]+$|check\.ts$", re.I)
+
+
+def find_repo_root(path_arg=None):
+    cur = os.path.abspath(os.path.expanduser(path_arg or os.getcwd()))
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        db = os.path.join(cur, ".codegraph", "codegraph.db")
+        if os.path.isfile(db):
+            return cur, db
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            sys.exit(f"No .codegraph/codegraph.db found at or above {path_arg or os.getcwd()}")
+        cur = parent
+
+
+def connect_db(db_path):
+    con = sqlite3.connect(db_path, timeout=5.0)
+    con.execute("PRAGMA query_only = ON")
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def route_to_regex(route_name):
+    # e.g. "GET /api/patients/:id" -> ("GET", "/api/patients/[^/]+")
+    parts = route_name.strip().split(None, 1)
+    if len(parts) == 2:
+        method, path = parts
+    else:
+        method, path = "", parts[0]
+    # Strip trailing dynamic param for clean substring match, keep prefix
+    segs = path.split("/")
+    static_prefix = []
+    for s in segs:
+        if s.startswith(":") or (s.startswith("[") and s.endswith("]")) or s.startswith("{"):
+            break
+        static_prefix.append(s)
+    prefix = "/".join(static_prefix)
+    # Require at least 2 path segments like /api/foo
+    if prefix.count("/") < 2:
+        return method, path, None
+    return method, path, prefix
+
+
+def rg_find_strings(repo_root, prefixes, exclude_files=None):
+    """Find code/test files & lines mentioning HTTP route prefixes (cross-tier UI, mobile, and E2E links)."""
+    exclude_files = set(exclude_files or ())
+    uniq = sorted({p for p in prefixes if p and len(p) >= 6}, key=len, reverse=True)
+    if not uniq:
+        return {}
+    pattern = "|".join(re.escape(p) for p in uniq)
+    cmd = [
+        "rg", "-n", "--no-heading", "--color=never",
+        "-g", "!node_modules", "-g", "!.next", "-g", "!.codegraph", "-g", "!dist",
+        "-g", "!*.lock", "-g", "!*.json", "-g", "!*.md", "-g", "!docs/**",
+        pattern, repo_root,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except Exception:
+        return {}
+    hits = collections.defaultdict(list)
+    for line in proc.stdout.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) < 3:
+            continue
+        rel = os.path.relpath(parts[0], repo_root)
+        if rel in exclude_files:
+            continue
+        lno = parts[1]
+        snippet = parts[2].strip()
+        if len(snippet) > 95:
+            snippet = snippet[:92] + "..."
+        hits[rel].append((lno, snippet))
+    return hits
+
+
+def short_sig(sig, limit=65):
+    if not sig:
+        return ""
+    s = " ".join(sig.split())
+    return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+def cmd_blast(args):
+    repo_root, db_path = find_repo_root(args.path)
+    con = connect_db(db_path)
+    target = args.target.strip()
+
+    # Determine seed nodes: either a file path (all exported / top-level callable symbols) or a symbol name
+    rel_target = os.path.relpath(os.path.abspath(target), repo_root) if os.path.exists(target) else target
+    file_rows = con.execute(
+        "SELECT * FROM nodes WHERE file_path = ? AND kind NOT IN ('file','import') ORDER BY start_line",
+        (rel_target,),
+    ).fetchall()
+    if not file_rows and ("/" in target or "." in target):
+        file_rows = con.execute(
+            "SELECT * FROM nodes WHERE file_path LIKE ? AND kind NOT IN ('file','import') ORDER BY start_line",
+            (f"%{target}",),
+        ).fetchall()
+
+    if file_rows:
+        exported = [r for r in file_rows if r["is_exported"]]
+        seeds = exported if exported else [r for r in file_rows if r["kind"] in ("function", "class", "method", "constant")]
+        seed_label = f"file `{file_rows[0]['file_path']}`"
+    else:
+        seeds = con.execute(
+            "SELECT * FROM nodes WHERE name = ? AND kind NOT IN ('file','import') ORDER BY is_exported DESC, file_path, start_line",
+            (target,),
+        ).fetchall()
+        seed_label = f"symbol `{target}`"
+
+    if not seeds:
+        sys.exit(f"No symbols found matching: {target}")
+
+    seed_ids = {r["id"] for r in seeds}
+    nodes_by_id = {r["id"]: r for r in seeds}
+
+    # Reverse BFS over calls / references / instantiates up to args.depth hops
+    # (Skip 'imports' edges for hop propagation so sibling exports in the same file don't cause false positives!)
+    depth_map = {sid: 0 for sid in seed_ids}
+    via_map = {}  # node_id -> list of (target_name, edge_kind, line)
+    frontier = list(seed_ids)
+
+    for hop in range(1, args.depth + 1):
+        if not frontier:
+            break
+        ph = ",".join("?" for _ in frontier)
+        rows = con.execute(
+            f"""
+            SELECT e.source, e.target, e.kind AS ekind, e.line, n.*
+            FROM edges e
+            JOIN nodes n ON n.id = e.source
+            WHERE e.target IN ({ph})
+              AND e.kind IN ('calls', 'references', 'instantiates', 'extends', 'implements', 'navigates')
+              AND n.kind NOT IN ('import')
+            """,
+            frontier,
+        ).fetchall()
+        next_frontier = []
+        for r in rows:
+            sid = r["source"]
+            tid = r["target"]
+            tname = nodes_by_id[tid]["name"] if tid in nodes_by_id else tid
+            via_map.setdefault(sid, []).append((tname, r["ekind"], r["line"]))
+            if sid not in depth_map:
+                depth_map[sid] = hop
+                nodes_by_id[sid] = r
+                if r["kind"] != "file":
+                    next_frontier.append(sid)
+        frontier = next_frontier
+
+    # Also find route nodes in any reached API route file
+    reached_files = {nodes_by_id[nid]["file_path"] for nid in depth_map}
+    route_nodes = []
+    if reached_files:
+        ph = ",".join("?" for _ in reached_files)
+        route_nodes = con.execute(
+            f"SELECT * FROM nodes WHERE kind = 'route' AND file_path IN ({ph}) ORDER BY file_path, start_line",
+            list(reached_files),
+        ).fetchall()
+
+    print(f"## Blast Radius: {seed_label} (depth={args.depth})")
+    print("### Seed Symbols")
+    for s in seeds:
+        sig = short_sig(s["signature"])
+        print(f"- `{s['name']}` ({s['kind']}) `{s['file_path']}:{s['start_line']}-{s['end_line']}` {sig}".rstrip())
+
+    # Group callers by hop
+    for hop in range(1, args.depth + 1):
+        hop_nodes = [nodes_by_id[nid] for nid, d in depth_map.items() if d == hop and nodes_by_id[nid]["kind"] != "file"]
+        if not hop_nodes:
+            continue
+        hop_nodes.sort(key=lambda r: (r["file_path"], r["start_line"]))
+        title = "Direct Callers (hop 1)" if hop == 1 else f"Indirect Callers (hop {hop})"
+        print(f"\n### {title} ({len(hop_nodes)})")
+        by_file = collections.defaultdict(list)
+        for n in hop_nodes:
+            by_file[n["file_path"]].append(n)
+        for fp, items in by_file.items():
+            parts = []
+            for n in items:
+                vias = via_map.get(n["id"], [])
+                calls_str = ", ".join(sorted({f"->{tn}:{ln}" if ln else f"->{tn}" for tn, _, ln in vias})[:3])
+                parts.append(f"`{n['name']}`:{n['start_line']} ({calls_str})")
+            print(f"- `{fp}`: " + "; ".join(parts))
+
+    # Cross-tier HTTP API routes & their UI / Mobile / E2E consumers
+    route_prefixes = []
+    if route_nodes:
+        print(f"\n### Reached Routes ({len(route_nodes)})")
+        for rn in route_nodes:
+            method, rpath, prefix = route_to_regex(rn["name"])
+            # Only cross-tier grep real API endpoints (method + /api/... or >= 2 segments), skip bare UI page roots
+            if prefix and method and prefix.count("/") >= 2:
+                route_prefixes.append(prefix)
+            print(f"- `{rn['name']}` → `{rn['file_path']}:{rn['start_line']}`")
+
+    # Single fast ripgrep for cross-tier API route callers & tests
+    if route_prefixes:
+        hits = rg_find_strings(repo_root, route_prefixes, exclude_files=reached_files)
+        ui_hits = {f: v for f, v in hits.items() if not TEST_RE.search(f)}
+        test_hits = {f: v for f, v in hits.items() if TEST_RE.search(f)}
+        if ui_hits:
+            print(f"\n### Cross-Tier API Route Consumers ({len(ui_hits)} files)")
+            for fp in sorted(ui_hits)[:25]:
+                ls = ", ".join(f":{lno} `{sn}`" for lno, sn in ui_hits[fp][:2])
+                more = f" (+{len(ui_hits[fp])-2})" if len(ui_hits[fp]) > 2 else ""
+                print(f"- `{fp}` {ls}{more}")
+        if test_hits:
+            print(f"\n### Related Tests / Verification Scripts ({len(test_hits)} files)")
+            for fp in sorted(test_hits)[:15]:
+                ls = ", ".join(f":{lno}" for lno, _ in test_hits[fp][:6])
+                more = f" (+{len(test_hits[fp])-6})" if len(test_hits[fp]) > 6 else ""
+                print(f"- `{fp}` lines {ls}{more}")
+
+    # Direct test references to seed symbol names
+    seed_names = [s["name"] for s in seeds if len(s["name"]) >= 4]
+    if seed_names:
+        test_sym = rg_find_strings(repo_root, seed_names, exclude_files=reached_files)
+        test_only = {f: v for f, v in test_sym.items() if TEST_RE.search(f)}
+        if test_only:
+            print(f"\n### Direct Symbol Test References ({len(test_only)} files)")
+            for fp in sorted(test_only):
+                ls = ", ".join(f":{lno}" for lno, _ in test_only[fp][:6])
+                print(f"- `{fp}` lines {ls}")
+
+
+def cmd_area(args):
+    """Map an entire feature/subsystem across backend, libs, UI, and mobile in ONE compact call."""
+    repo_root, db_path = find_repo_root(args.path)
+    con = connect_db(db_path)
+    terms = [t.strip().lower() for t in args.terms if t.strip()]
+    if not terms:
+        sys.exit("Provide at least one search term")
+
+    # 1. Find all files whose path matches any term
+    all_files = [r["path"] for r in con.execute("SELECT path FROM files ORDER BY path").fetchall()]
+    matched_files = [
+        f for f in all_files
+        if not TEST_RE.search(f) and any(t in f.lower() for t in terms)
+    ]
+
+    # 2. Also find files with symbols matching the term (if few files matched directly)
+    sym_files = set()
+    for t in terms:
+        rows = con.execute(
+            """
+            SELECT DISTINCT file_path FROM nodes
+            WHERE lower(name) LIKE ? AND kind NOT IN ('file','import','property','field')
+            LIMIT 40
+            """,
+            (f"%{t}%",),
+        ).fetchall()
+        for r in rows:
+            if not TEST_RE.search(r["file_path"]):
+                sym_files.add(r["file_path"])
+
+    core_files = sorted(set(matched_files))
+    secondary_files = sorted(sym_files - set(core_files))
+    target_files = (core_files + secondary_files)[: args.max_files]
+
+    if not target_files:
+        sys.exit(f"No files or symbols matched: {' '.join(terms)}")
+
+    ph = ",".join("?" for _ in target_files)
+    nodes = con.execute(
+        f"""
+        SELECT * FROM nodes
+        WHERE file_path IN ({ph})
+          AND kind NOT IN ('file','import','property','field')
+        ORDER BY file_path, start_line
+        """,
+        target_files,
+    ).fetchall()
+
+    nodes_by_file = collections.defaultdict(list)
+    node_ids = []
+    node_map = {}
+    for n in nodes:
+        nodes_by_file[n["file_path"]].append(n)
+        node_ids.append(n["id"])
+        node_map[n["id"]] = n
+
+    # 3. Find external callers into core files (who triggers/uses this subsystem!)
+    core_node_ids = [n["id"] for f in core_files for n in nodes_by_file[f]]
+    ext_callers = collections.defaultdict(list)
+    if core_node_ids:
+        ph_c = ",".join("?" for _ in core_node_ids)
+        rows = con.execute(
+            f"""
+            SELECT e.source, e.target, e.line, n.name AS sname, n.file_path AS sfile, n.start_line AS sline
+            FROM edges e
+            JOIN nodes n ON n.id = e.source
+            WHERE e.target IN ({ph_c})
+              AND e.kind IN ('calls', 'references', 'instantiates')
+              AND n.kind NOT IN ('file','import')
+            """,
+            core_node_ids,
+        ).fetchall()
+        core_set = set(core_files)
+        for r in rows:
+            if r["sfile"] not in core_set and not TEST_RE.search(r["sfile"]):
+                tname = node_map[r["target"]]["name"]
+                ext_callers[r["sfile"]].append(f"`{r['sname']}`:{r['sline']} -> `{tname}`:{r['line'] or ''}")
+
+    print(f"## Subsystem Map: `{' '.join(terms)}` ({len(core_files)} core files, {len(secondary_files)} symbol-matched)")
+    for fp in core_files[: args.max_files]:
+        items = nodes_by_file[fp]
+        if not items:
+            print(f"- `{fp}` (no extracted symbols)")
+            continue
+        print(f"\n### `{fp}`")
+        for n in items[:25]:
+            exp = "export " if n["is_exported"] else ""
+            sig = short_sig(n["signature"], 70)
+            print(f"- {exp}{n['kind']} `{n['name']}` ({n['start_line']}-{n['end_line']}) {sig}".rstrip())
+        if len(items) > 25:
+            print(f"- ... (+{len(items)-25} more symbols)")
+
+    if ext_callers:
+        print(f"\n### External Callers into Subsystem ({len(ext_callers)} files)")
+        for fp in sorted(ext_callers)[:25]:
+            uniq = sorted(set(ext_callers[fp]))[:5]
+            more = f" (+{len(set(ext_callers[fp]))-5})" if len(set(ext_callers[fp])) > 5 else ""
+            print(f"- `{fp}`: " + "; ".join(uniq) + more)
+
+    if secondary_files:
+        shown = [f for f in secondary_files if f not in ext_callers][:12]
+        if shown:
+            print(f"\n### Other Files with Matching Symbols ({len(shown)})")
+            for fp in shown:
+                syms = [f"`{n['name']}`:{n['start_line']}" for n in nodes_by_file[fp] if any(t in n["name"].lower() for t in terms)][:5]
+                if syms:
+                    print(f"- `{fp}`: " + ", ".join(syms))
+
+
+def cmd_outline(args):
+    repo_root, db_path = find_repo_root(args.path)
+    con = connect_db(db_path)
+    all_files = [r["path"] for r in con.execute("SELECT path FROM files ORDER BY path").fetchall()]
+    matched = []
+    for pat in args.files:
+        rel = os.path.relpath(os.path.abspath(pat), repo_root) if os.path.exists(pat) else pat
+        if rel in all_files:
+            matched.append(rel)
+        else:
+            for f in all_files:
+                if fnmatch.fnmatch(f, pat) or pat in f:
+                    matched.append(f)
+    matched = sorted(set(matched))[:25]
+    if not matched:
+        sys.exit("No indexed files matched.")
+    for fp in matched:
+        rows = con.execute(
+            "SELECT * FROM nodes WHERE file_path = ? AND kind NOT IN ('file','import','property','field') ORDER BY start_line",
+            (fp,),
+        ).fetchall()
+        print(f"### `{fp}` ({len(rows)} symbols)")
+        for n in rows:
+            exp = "export " if n["is_exported"] else ""
+            sig = short_sig(n["signature"], 75)
+            print(f"- {exp}{n['kind']} `{n['name']}` ({n['start_line']}-{n['end_line']}) {sig}".rstrip())
+
+
+def cmd_query(args):
+    _, db_path = find_repo_root(args.path)
+    con = connect_db(db_path)
+    rows = con.execute(
+        """
+        SELECT n.*, (SELECT COUNT(*) FROM edges e WHERE e.target = n.id AND e.kind IN ('calls','references')) AS indeg
+        FROM nodes n
+        WHERE lower(n.name) LIKE ? AND n.kind NOT IN ('file','import')
+        ORDER BY (lower(n.name) = ?) DESC, n.is_exported DESC, indeg DESC
+        LIMIT ?
+        """,
+        (f"%{args.term.lower()}%", args.term.lower(), args.limit),
+    ).fetchall()
+    for n in rows:
+        print(f"{n['kind']:<10} `{n['name']}` `{n['file_path']}:{n['start_line']}-{n['end_line']}` (callers:{n['indeg']}) {short_sig(n['signature'], 60)}".rstrip())
+
+
+def main():
+    p = argparse.ArgumentParser(prog="cg", description="Ultra-compact SQLite graph queries over .codegraph/codegraph.db")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pb = sub.add_parser("blast", help="Full multi-hop blast radius + routes + cross-tier UI/test consumers")
+    pb.add_argument("target", help="File path or symbol name")
+    pb.add_argument("-d", "--depth", type=int, default=4)
+    pb.add_argument("-p", "--path", default=None)
+    pb.set_defaults(func=cmd_blast)
+
+    pa = sub.add_parser("area", help="Map an entire subsystem/feature across backend, libs, UI, and mobile")
+    pa.add_argument("terms", nargs="+", help="Feature/directory/symbol keywords")
+    pa.add_argument("--max-files", type=int, default=25)
+    pa.add_argument("-p", "--path", default=None)
+    pa.set_defaults(func=cmd_area)
+
+    po = sub.add_parser("outline", help="Compact symbol + signature + line-range outline for files/globs")
+    po.add_argument("files", nargs="+")
+    po.add_argument("-p", "--path", default=None)
+    po.set_defaults(func=cmd_outline)
+
+    pq = sub.add_parser("query", help="Fast symbol search with exact line ranges and caller counts")
+    pq.add_argument("term")
+    pq.add_argument("-l", "--limit", type=int, default=20)
+    pq.add_argument("-p", "--path", default=None)
+    pq.set_defaults(func=cmd_query)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

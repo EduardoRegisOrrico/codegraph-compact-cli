@@ -1,16 +1,20 @@
 ---
-description: Use CodeGraph compact structural CLI commands first in indexed repositories
+description: Use cg (direct SQLite CodeGraph CLI) for fast, low-token codebase exploration
 alwaysApply: true
 ---
 
-## CodeGraph (Compact CLI)
+## CodeGraph (`cg` SQLite CLI)
 
-In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root, or inside a sub-repo of a multi-repo workspace), use its compact structural CLI commands when tracing **multi-hop symbol callers, callees, or refactor blast radius** (or on large repos where `grep` is noisy):
+In repositories indexed by CodeGraph (a `.codegraph/codegraph.db` file exists at the repo root, or inside a sub-repo of a multi-repo workspace), use `cg` in Round 1 to collapse multi-round exploration into **2–3 API rounds**:
 
-- `codegraph impact -d 4 <symbol>` — multi-hop blast radius (files, routes, callers, line numbers in ~1–4 KB)
-- `codegraph callers <symbol>` / `codegraph callees <symbol>` — direct call graph hops
-- `codegraph query <name>` — locate symbol definitions and exact line numbers
-- `codegraph node -f <file> --symbols-only` — file symbol map + dependents
+- `cg blast <file_or_symbol>` — full multi-hop blast radius (exported signatures, direct & indirect callers with line numbers, reached HTTP routes, cross-tier UI/mobile route consumers, and test refs) in one ~50ms call
+- `cg area <keyword...>` — complete subsystem map across backend, libs, UI, and mobile (all matching files, exported symbols, signatures, exact line ranges, and external callers into the subsystem) in one ~90ms call
+- `cg outline <file_or_glob...>` — compact symbol + signature + line-range outline for multiple files at once
+- `cg query <term>` — fast symbol lookup with exact line ranges and caller counts
 - Pass `-p <subrepo>` when working from a multi-repo workspace root.
 
-Workflow: chain related `codegraph` lookups in one shell command to map exact files and lines, then batch targeted file reads in parallel. On broad feature scans where parallel `Grep`/`Read` already answers cleanly in 1–2 rounds, don't add an extra sequential turn just to run `codegraph`. **Avoid `codegraph explore`** (its ~24 KB code dumps bloat context and cache-write tokens). After editing files, pulling, or switching branches, run `codegraph sync --no-color` (~0.5s) before querying if you need fresh edges. If there is no `.codegraph/` directory, skip CodeGraph.
+Workflow:
+1. Run `cg blast` or `cg area` in **Round 1** (combine with `Glob`/`Grep` in the same round if checking E2E specs or schema files).
+2. Treat `cg`'s file paths, symbol names, signatures, line ranges, and call edges as authoritative — then batch targeted `Read` calls in **Round 2** only for the specific files/lines needing implementation detail.
+3. **Never run `codegraph sync` upfront** (it wastes an API round on clean repos) — only run `codegraph sync --no-color` (~0.5s) if you have already edited files, pulled, or switched branches in this session and need updated edges.
+4. **Avoid `codegraph explore`** (its ~24 KB verbatim dumps bloat cache-write tokens and context). If there is no `.codegraph/` directory, skip `cg`.

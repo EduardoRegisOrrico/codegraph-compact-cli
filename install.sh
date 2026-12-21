@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 RULE_SRC="${SCRIPT_DIR}/rules/codegraph.md"
+CG_SRC="${SCRIPT_DIR}/bin/cg"
 BENCH_SRC="${SCRIPT_DIR}/bin/codegraph-bench"
 
 DRY_RUN=0
@@ -51,14 +52,16 @@ if [ -x "$CG_BIN" ]; then
   fi
 fi
 
-# 3. Install codegraph-bench
+# 3. Install cg and codegraph-bench
 if [ "$DRY_RUN" -eq 1 ]; then
+  log "(dry-run) Would install ${CG_SRC} -> ${BIN_DIR}/cg"
   log "(dry-run) Would install ${BENCH_SRC} -> ${BIN_DIR}/codegraph-bench"
 else
   mkdir -p "$BIN_DIR"
+  cp "$CG_SRC" "${BIN_DIR}/cg"
   cp "$BENCH_SRC" "${BIN_DIR}/codegraph-bench"
-  chmod +x "${BIN_DIR}/codegraph-bench"
-  log "Installed ${BIN_DIR}/codegraph-bench"
+  chmod +x "${BIN_DIR}/cg" "${BIN_DIR}/codegraph-bench"
+  log "Installed ${BIN_DIR}/cg and ${BIN_DIR}/codegraph-bench"
 fi
 
 # 4. Install Compact CLI rules into detected agents (+ optional MCP cleanup)

@@ -63,12 +63,13 @@ for rel in [
                 else:
                     os.unlink(p)
 
-# 3. Remove codegraph-bench
-bench = H("~/.local/bin/codegraph-bench")
-if os.path.exists(bench):
-    note("Remove ~/.local/bin/codegraph-bench")
-    if not dry_run:
-        os.unlink(bench)
+# 3. Remove cg and codegraph-bench
+for tool in ("cg", "codegraph-bench"):
+    p = H(f"~/.local/bin/{tool}")
+    if os.path.exists(p):
+        note(f"Remove ~/.local/bin/{tool}")
+        if not dry_run:
+            os.unlink(p)
 
 # 4. Optionally remove standalone codegraph CLI
 if remove_cli:
