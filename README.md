@@ -8,17 +8,12 @@ By default, `codegraph install` wires an MCP server exposing `codegraph_explore`
 
 In controlled A/B benchmarks on a 1,307-file TypeScript monorepo (Next.js API + web + Expo mobile), the default MCP server **increased** real token/dollar cost on both Antigravity and Claude Code, while switching to CodeGraph's compact structural CLI (`impact -d 4`, `callers`, `callees`, `query`, `node --symbols-only`, ~1–3.6 KB per call) **beat both Control and Default MCP on every metric**:
 
-### Antigravity / Gemini Neon (3 multi-file tasks combined)
-
-| Setup | Total Tokens | Uncached Input | Final Context | Tool Calls / Turns | Wall Time |
-|---|---:|---:|---:|---:|---:|
-| Control (`rg` + `read_file`) | 2.03M | 299k | 288k | 127 / 35 | 327s |
-| Default CodeGraph MCP (`codegraph_explore`) | 6.27M (+209%) | 653k (+119%) | 616k (+114%) | 137 / 52 | 448s (+37%) |
-| **Compact CodeGraph CLI** | **1.36M (-32.7%)** | **244k (-18.3%)** | **233k (-19.4%)** | **108 / 31 (-15%)** | **310s (-5%)** |
-
-*(In Antigravity, ~24 KB MCP responses exceeded the ~10 KB inline cap, spilling 49 of 68 calls to disk and doubling turns.)*
-
 ### Claude Code / Opus 5.5 (2 multi-file tasks combined)
+
+<img src="assets/benchmark-claude-opus.png" alt="Claude Code Opus 5.5 3-Way Benchmark: Control vs Default CodeGraph MCP vs Compact CodeGraph CLI" width="100%" />
+
+<details>
+<summary>Raw numbers table (Claude Code / Opus 5.5)</summary>
 
 | Setup | Real Cost (USD) | Total Tokens | Uncached / Cache Write | Final Context | Tool Calls | Wall Time |
 |---|---:|---:|---:|---:|---:|---:|
@@ -26,7 +21,22 @@ In controlled A/B benchmarks on a 1,307-file TypeScript monorepo (Next.js API + 
 | Default CodeGraph MCP (`codegraph_explore`) | $3.943 (+8.2%) | 2.90M (-33%) | 390k (+28%) | 405k (+22%) | 16 | 144s |
 | **Compact CodeGraph CLI** | **$3.089 (-15.2%)** | **3.51M (-19%)** | **264k (-14%)** | **295k (-11%)** | **31 (-56%)** | **156s (-13%)** |
 
-*(On Anthropic billing, cache-write tokens cost ~12.5× more than cache reads — so Default MCP's +28% cache-write bloat made it +8.2% more expensive in real dollars despite lower headline total tokens.)*
+</details>
+
+### Antigravity / Gemini Neon (3 multi-file tasks combined)
+
+<img src="assets/benchmark-antigravity.png" alt="Antigravity Gemini Neon 3-Way Benchmark: Control vs Default CodeGraph MCP vs Compact CodeGraph CLI" width="100%" />
+
+<details>
+<summary>Raw numbers table (Antigravity / Gemini Neon)</summary>
+
+| Setup | Total Tokens | Uncached Input | Final Context | Tool Calls / Turns | Wall Time |
+|---|---:|---:|---:|---:|---:|
+| Control (`rg` + `read_file`) | 2.03M | 299k | 288k | 127 / 35 | 327s |
+| Default CodeGraph MCP (`codegraph_explore`) | 6.27M (+209%) | 653k (+119%) | 616k (+114%) | 137 / 52 | 448s (+37%) |
+| **Compact CodeGraph CLI** | **1.36M (-32.7%)** | **244k (-18.3%)** | **233k (-19.4%)** | **108 / 31 (-15%)** | **310s (-5%)** |
+
+</details>
 
 ## Quick Start (new Mac or VPS)
 
