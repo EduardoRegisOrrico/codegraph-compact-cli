@@ -1,15 +1,16 @@
 # CodeGraph Compact CLI Setup
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Claude Opus 5.6](https://img.shields.io/badge/Claude_Opus_5.6-Benchmarked-3b82f6)](#claude-code--opus-56-token--quota-focus)
 [![Claude Opus 5.5](https://img.shields.io/badge/Claude_Opus_5.5--15.2%25_USD-22c55e)](#claude-code--opus-55-2-multi-file-tasks-combined)
 [![Antigravity](https://img.shields.io/badge/Antigravity--32.7%25_tokens-22c55e)](#antigravity--gemini-neon-3-multi-file-tasks-combined)
 [![Agents](https://img.shields.io/badge/Agents-Claude_Code_%C2%B7_Cursor_%C2%B7_Antigravity_%C2%B7_Codex_%C2%B7_OpenCode_%C2%B7_Pi_%C2%B7_Grok-6366f1)](#quick-start-manual)
 
-**Cut real AI coding-agent costs and context bloat with [CodeGraph](https://github.com/colbymchenry/codegraph) — without its bloated default MCP server.**
+**Measured, honest guide to using [CodeGraph](https://github.com/colbymchenry/codegraph) without burning extra tokens or subscription quota.**
 
-By default, `codegraph install` wires an MCP server (`codegraph_explore`, ~24 KB of verbatim code per call) plus a `UserPromptSubmit` hook (~9 KB of guessed context on every prompt). In real-world A/B tests, that default setup **increased** real USD cost on Claude Opus 5.5 (+8.2%) and exploded token usage on Antigravity (+209%).
+By default, `codegraph install` wires an MCP server (`codegraph_explore`, ~24 KB of verbatim code per call) plus a `UserPromptSubmit` hook (~9 KB of guessed context on every prompt). Across **three models/harnesses** on a real 1,307-file TypeScript monorepo, **Default CodeGraph MCP lost on real cost/quota every single time** (+209% tokens on Antigravity, +8.2% USD on Opus 5.5, +18.5% uncached tokens / +15.5% USD on Opus 5.6).
 
-Switching agents to CodeGraph's **compact structural CLI** (`impact -d 4`, `callers`, `callees`, `query`, `node --symbols-only` — 1–3.6 KB per call) flips every metric green: **-15.2% real USD cost on Claude Opus 5.5**, **-32.7% total tokens on Antigravity**, **smaller context windows**, and **zero MCP server overhead**.
+Switching to CodeGraph's **compact structural CLI** (`impact -d 4`, `callers`, `callees`, `query`, `node --symbols-only` — 1–3.6 KB per call) delivers major wins on **Antigravity (-32.7% tokens)** and **Claude Opus 5.5 (-15.2% USD, -18.6% tokens)** — while on **Claude Opus 5.6**, native parallel `Read`+`Grep` got so fast (4–5 batched rounds) that Compact CLI only beats Control on multi-hop **blast-radius** queries (-2.7% uncached tokens, -70% tool calls) and shouldn't be forced on broad feature scans.
 
 ---
 
@@ -35,6 +36,23 @@ Set up CodeGraph Compact CLI from https://github.com/EduardoRegisOrrico/codegrap
 | **Control (`grep` / `read`)** | Iterative text search + full file reads | Variable | High turn count, repeated file scans |
 | **Default CodeGraph MCP** | `codegraph_explore` verbatim code dumps + 9 KB `prompt-hook` | ~24 KB | Spikes Anthropic cache-write cost (+28%) & triggers harness spill-to-file |
 | **Compact CodeGraph CLI** | Pure call-graph map (`impact`, `callers`, `callees`, `query`, `node --symbols-only`) + targeted file reads | **1–3.6 KB** | **Lower real USD cost, fewer turns, smaller final context** |
+
+### Claude Code / Opus 5.6 (token & quota focus)
+
+<img src="assets/benchmark-claude-opus-5-6.png" alt="Claude Code Opus 5.6 3-Way Token Benchmark: Control vs Default CodeGraph MCP vs Compact CodeGraph CLI" width="100%" />
+
+<details>
+<summary>Raw numbers table (Claude Code / Opus 5.6 · 1,307-file TS monorepo)</summary>
+
+| Setup | Total Tokens | Uncached / Cache Write | Final Context | API Rounds | Tool Calls | Real Cost (USD) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Control (`Read` + `Grep` + `Glob`)** | **1.24M** | **293k** | **319k** | **9 (5 + 4)** | 52 | **$2.759** |
+| Default CodeGraph MCP (`codegraph_explore`) | 1.37M (+10.5%) | 347k (+18.5%) | 362k (+13.4%) | 9 (5 + 4) | 35 (-33%) | $3.186 (+15.5%) |
+| Compact CodeGraph CLI | 1.45M (+17.0%) | 305k (+4.0%) | 334k (+4.6%) | 10 (5 + 5) | **23 (-56%)** | $2.875 (+4.2%) |
+
+*Per-task split on Opus 5.6: on **T2 (Blast Radius)** Compact CLI edged Control on uncached tokens (-2.7%), cost (-2.7%), and tool calls (-70%, 8 vs 27). On **T3 (Broad Web+Mobile Push Flow)** Control finished in 4 batched rounds vs CLI's 5 rounds, saving ~204k cached-read tokens. That's why [rules/codegraph.md](rules/codegraph.md) scopes Compact CLI to multi-hop symbol/blast-radius lookups and large repos instead of forcing an extra round on broad scans.*
+
+</details>
 
 ### Claude Code / Opus 5.5 (2 multi-file tasks combined)
 
