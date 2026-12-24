@@ -7,7 +7,7 @@ alwaysApply: true
 
 In repositories indexed by CodeGraph (a `.codegraph/codegraph.db` file exists at the repo root, or inside a sub-repo of a multi-repo workspace), use `cg` in Round 1 to collapse multi-round exploration into **2–3 API rounds**:
 
-- `cg blast <file_or_symbol>` — full multi-hop blast radius (exported signatures, direct & indirect callers with line numbers, reached HTTP routes, cross-tier UI/mobile route consumers, and test refs) in one ~50ms call
+- `cg blast <file_or_symbol>` — full multi-hop blast radius (exported signatures, direct & indirect callers with line numbers, reached HTTP routes, cross-tier UI/mobile route consumers, and test refs) in one ~50ms call. Long answers are shortened to counts per file and say so; run it on one symbol, or add `--full`, for the rest
 - `cg area <keyword...>` — complete subsystem map across backend, libs, UI, and mobile (all matching files, exported symbols, signatures, exact line ranges, and external callers into the subsystem) in one ~90ms call
 - `cg outline <file_or_glob...>` — compact symbol + signature + line-range outline for multiple files at once
 - `cg query <term>` — fast symbol lookup with exact line ranges and caller counts

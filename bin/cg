@@ -108,6 +108,42 @@ def short_sig(sig, limit=65):
     return s if len(s) <= limit else s[: limit - 3] + "..."
 
 
+# `cg blast` shortens its answer once it passes this many characters (about 2,000 tokens).
+BLAST_BUDGET = 8000
+
+
+def count_by_file(rows, noun, limit=20):
+    """One line per file with a count, for lists that are too long to print in full."""
+    counts = collections.Counter(r["file_path"] for r in rows)
+    lines = [f"- `{fp}`: {c} {noun}{'s' if c != 1 else ''}" for fp, c in counts.most_common(limit)]
+    if len(counts) > limit:
+        lines.append(f"- ... (+{len(counts) - limit} more files)")
+    return lines
+
+
+def fit_sections(sections, budget):
+    """Swap sections for their short form, lowest `keep` first, until the answer fits the budget.
+
+    Returns the titles of the shortened sections. Sections without a short form are never cut.
+    """
+    def size(sec):
+        return sum(len(line) + 1 for line in sec["lines"])
+
+    shortened = []
+    total = sum(size(sec) for sec in sections)
+    for sec in sorted((x for x in sections if x.get("short")), key=lambda x: x["keep"]):
+        if total <= budget:
+            break
+        before = size(sec)
+        after = sum(len(line) + 1 for line in sec["short"])
+        if after >= before:
+            continue
+        sec["lines"] = sec["short"]
+        total += after - before
+        shortened.append(sec["title"])
+    return shortened
+
+
 def cmd_blast(args):
     repo_root, db_path = find_repo_root(args.path)
     con = connect_db(db_path)
@@ -186,11 +222,16 @@ def cmd_blast(args):
             list(reached_files),
         ).fetchall()
 
-    print(f"## Blast Radius: {seed_label} (depth={args.depth})")
-    print("### Seed Symbols")
+    sections = []
+
+    def add(title, lines, short=None, keep=0):
+        sections.append({"title": title, "lines": lines, "short": short, "keep": keep})
+
+    seed_lines = []
     for s in seeds:
         sig = short_sig(s["signature"])
-        print(f"- `{s['name']}` ({s['kind']}) `{s['file_path']}:{s['start_line']}-{s['end_line']}` {sig}".rstrip())
+        seed_lines.append(f"- `{s['name']}` ({s['kind']}) `{s['file_path']}:{s['start_line']}-{s['end_line']}` {sig}".rstrip())
+    add("Seed Symbols", seed_lines)
 
     # Group callers by hop
     for hop in range(1, args.depth + 1):
@@ -199,28 +240,40 @@ def cmd_blast(args):
             continue
         hop_nodes.sort(key=lambda r: (r["file_path"], r["start_line"]))
         title = "Direct Callers (hop 1)" if hop == 1 else f"Indirect Callers (hop {hop})"
-        print(f"\n### {title} ({len(hop_nodes)})")
         by_file = collections.defaultdict(list)
         for n in hop_nodes:
             by_file[n["file_path"]].append(n)
+        lines = []
         for fp, items in by_file.items():
             parts = []
             for n in items:
                 vias = via_map.get(n["id"], [])
                 calls_str = ", ".join(sorted({f"->{tn}:{ln}" if ln else f"->{tn}" for tn, _, ln in vias})[:3])
                 parts.append(f"`{n['name']}`:{n['start_line']} ({calls_str})")
-            print(f"- `{fp}`: " + "; ".join(parts))
+            lines.append(f"- `{fp}`: " + "; ".join(parts))
+        # Direct callers are the code you may have to edit, so they are always listed in full.
+        # Of the rest, the farthest hop is shortened first.
+        short = count_by_file(hop_nodes, "caller") if hop > 1 else None
+        add(f"{title} ({len(hop_nodes)})", lines, short, keep=1000 - hop)
 
     # Cross-tier HTTP API routes & their UI / Mobile / E2E consumers
     route_prefixes = []
     if route_nodes:
-        print(f"\n### Reached Routes ({len(route_nodes)})")
+        real_routes = []
+        test_routes = []
         for rn in route_nodes:
             method, rpath, prefix = route_to_regex(rn["name"])
             # Only cross-tier grep real API endpoints (method + /api/... or >= 2 segments), skip bare UI page roots
             if prefix and method and prefix.count("/") >= 2:
                 route_prefixes.append(prefix)
-            print(f"- `{rn['name']}` → `{rn['file_path']}:{rn['start_line']}`")
+            (test_routes if TEST_RE.search(rn["file_path"]) else real_routes).append(rn)
+
+        if real_routes:
+            lines = [f"- `{rn['name']}` → `{rn['file_path']}:{rn['start_line']}`" for rn in real_routes]
+            add(f"Reached Routes ({len(real_routes)})", lines, count_by_file(real_routes, "route"), keep=1)
+        if test_routes:
+            lines = [f"- `{rn['name']}` → `{rn['file_path']}:{rn['start_line']}`" for rn in test_routes]
+            add(f"Routes Declared in Test Files ({len(test_routes)})", lines, count_by_file(test_routes, "route"), keep=0)
 
     # Single fast ripgrep for cross-tier API route callers & tests
     if route_prefixes:
@@ -228,17 +281,19 @@ def cmd_blast(args):
         ui_hits = {f: v for f, v in hits.items() if not TEST_RE.search(f)}
         test_hits = {f: v for f, v in hits.items() if TEST_RE.search(f)}
         if ui_hits:
-            print(f"\n### Cross-Tier API Route Consumers ({len(ui_hits)} files)")
+            lines = []
             for fp in sorted(ui_hits)[:25]:
                 ls = ", ".join(f":{lno} `{sn}`" for lno, sn in ui_hits[fp][:2])
                 more = f" (+{len(ui_hits[fp])-2})" if len(ui_hits[fp]) > 2 else ""
-                print(f"- `{fp}` {ls}{more}")
+                lines.append(f"- `{fp}` {ls}{more}")
+            add(f"Cross-Tier API Route Consumers ({len(ui_hits)} files)", lines)
         if test_hits:
-            print(f"\n### Related Tests / Verification Scripts ({len(test_hits)} files)")
+            lines = []
             for fp in sorted(test_hits)[:15]:
                 ls = ", ".join(f":{lno}" for lno, _ in test_hits[fp][:6])
                 more = f" (+{len(test_hits[fp])-6})" if len(test_hits[fp]) > 6 else ""
-                print(f"- `{fp}` lines {ls}{more}")
+                lines.append(f"- `{fp}` lines {ls}{more}")
+            add(f"Related Tests / Verification Scripts ({len(test_hits)} files)", lines)
 
     # Direct test references to seed symbol names
     seed_names = [s["name"] for s in seeds if len(s["name"]) >= 4]
@@ -246,10 +301,21 @@ def cmd_blast(args):
         test_sym = rg_find_strings(repo_root, seed_names, exclude_files=reached_files)
         test_only = {f: v for f, v in test_sym.items() if TEST_RE.search(f)}
         if test_only:
-            print(f"\n### Direct Symbol Test References ({len(test_only)} files)")
+            lines = []
             for fp in sorted(test_only):
                 ls = ", ".join(f":{lno}" for lno, _ in test_only[fp][:6])
-                print(f"- `{fp}` lines {ls}")
+                lines.append(f"- `{fp}` lines {ls}")
+            short = lines[:15] + [f"- ... (+{len(lines) - 15} more files)"] if len(lines) > 15 else None
+            add(f"Direct Symbol Test References ({len(test_only)} files)", lines, short, keep=2)
+
+    shortened = [] if args.full else fit_sections(sections, BLAST_BUDGET)
+
+    print(f"## Blast Radius: {seed_label} (depth={args.depth})")
+    print("\n\n".join("\n".join([f"### {sec['title']}"] + sec["lines"]) for sec in sections))
+    if shortened:
+        print("\n### Shortened to Counts")
+        print("- " + "; ".join(shortened))
+        print("- For details, run `cg blast <symbol>` on one seed symbol, or add `--full` for every line.")
 
 
 def cmd_area(args):
@@ -414,6 +480,7 @@ def main():
     pb.add_argument("target", help="File path or symbol name")
     pb.add_argument("-d", "--depth", type=int, default=4)
     pb.add_argument("-p", "--path", default=None)
+    pb.add_argument("--full", action="store_true", help="Print every line, even when the answer is long")
     pb.set_defaults(func=cmd_blast)
 
     pa = sub.add_parser("area", help="Map an entire subsystem/feature across backend, libs, UI, and mobile")

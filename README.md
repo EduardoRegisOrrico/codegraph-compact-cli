@@ -151,10 +151,13 @@ codegraph init --yes --local-only
 
 ```bash
 cg blast lib/auth.ts            # Multi-hop callers + reached HTTP routes + cross-tier UI/test refs (~50ms)
+cg blast lib/auth.ts --full     # Same, without the size limit described below
 cg area push                    # Full subsystem map: files, exports, signatures, line ranges, external callers (~90ms)
 cg outline "src/api/*.ts"       # Compact symbol + signature + line-range outline for multiple files
 cg query authenticateUser       # Fast symbol lookup with line ranges & caller counts
 ```
+
+`cg blast` keeps its answer near 8 KB. When a file is used by most of the project, routes declared in test files, other routes, long test lists and the farthest callers are replaced, in that order, by counts per file. Seed symbols and direct callers are always listed in full, so an answer can still go over the limit. The last lines say what was shortened and how to get the details.
 
 ### T3 Code worktrees (automatic indexing)
 
